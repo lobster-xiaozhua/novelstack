@@ -1,26 +1,72 @@
-name: Release APK
+name: Release APK (manual)
 
-# 第八阶段：打 tag 时构建**已签名** APK，计算 SHA-256 并上传到多个镜像。
-# 镜像地址与令牌全部来自 repository 配置，workflow 内不硬编码：
-#   vars.APK_MIRRORS           逗号分隔的上传 URL 列表（如 https://mirror1/upload/apk,https://mirror2/...）
-#   secrets.APK_UPLOAD_TOKEN    上传令牌（Bearer）
-# 签名来自 secrets（缺一不可，否则拒绝分发）：
-#   secrets.KEYSTORE_B64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
-# 未配置 APK_MIRRORS 时只产出 artifact + 哈希 + manifest，不对外分发。
+# 带签名 APK 的构建与发布，改为**手动触发 + 确认词**双闸门：
+#   1) 只能从 Actions 页面点 "Run workflow" 启动（不响应 push/tag，杜绝自动触发）；
+#   2) 必须填写 confirm=RELEASE 才会真正构建，填错直接失败，防误点。
 #
-# 版本号取自 tag：v0.2.1 → versionName=0.2.1，versionCode=201。
-# 不做这层映射的话 release 包会永远自报 0.1.0，客户端每次检查都提示有新版本。
+# 触发时填写：
+#   version  : 版本号，形如 1.0.1（必填）
+#   confirm  : 确认词，必须精确输入 RELEASE（必填）
+#   prerelease: 是否标记为预发布（可选，默认 false）
+#
+# 产物：创建 GitHub Release（tag v<version>），上传已签名 APK + apk-manifest.json。
+# 用户可在仓库 Releases 页面直接下载 APK，无需登录沙箱。
+#
+# 签名材料来自 repository secrets（缺一即拒绝构建，未签名包绝不发布）：
+#   KEYSTORE_B64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD
+#
+# 版本号映射：1.0.1 -> versionName=1.0.1, versionCode=101（major*10000+minor*100+patch）。
 
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号，如 1.0.1'
+        required: true
+        type: string
+      confirm:
+        description: '确认词：必须精确输入 RELEASE 才会构建'
+        required: true
+        type: string
+      prerelease:
+        description: '标记为预发布（可选）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write   # 创建 Release / 上传 asset 所需
 
 jobs:
+  guard:
+    name: 校验确认词与版本号
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check confirm token
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM" != "RELEASE" ]; then
+            echo "::error::确认词错误：收到 '$CONFIRM'，必须精确输入 RELEASE 才会构建。本次不构建任何产物。"
+            exit 1
+          fi
+          echo "确认词校验通过"
+
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::版本号必须是 MAJOR.MINOR.PATCH（如 1.0.1），当前为 '$VERSION'"
+            exit 1
+          fi
+          echo "版本号校验通过：$VERSION"
+
   build-apk:
-    name: build + publish APK
+    name: 构建签名 APK 并发布 Release
+    needs: guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,26 +75,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # wrapper jar 已随仓库提交（.gitattributes 标记 binary），
-      # 这里只需补执行位：checkout 在部分平台上不保留 +x。
-      - name: Ensure Gradle wrapper executable
-        run: chmod +x android/gradlew
+      # wrapper jar 已随仓库提交（.gitattributes 标注 binary）；
+      # 这里同时还原 b64 副本并补执行位，兼容 API 推送丢失 +x 的情况。
+      - name: Restore Gradle wrapper
+        run: |
+          if [ -f android/gradle/wrapper/gradle-wrapper.jar.b64 ]; then
+            base64 -d android/gradle/wrapper/gradle-wrapper.jar.b64 > android/gradle/wrapper/gradle-wrapper.jar
+          fi
+          chmod +x android/gradlew
 
-      - name: Derive version from tag
+      - name: Derive version code
         id: ver
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          v="${GITHUB_REF_NAME#v}"
-          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tag 必须是 vMAJOR.MINOR.PATCH，当前为 ${GITHUB_REF_NAME}"
-            exit 1
-          fi
-          IFS='.' read -r major minor patch <<< "$v"
-          echo "name=$v" >> "$GITHUB_OUTPUT"
-          # versionCode 必须随版本单调递增：major*10000 + minor*100 + patch
+          IFS='.' read -r major minor patch <<< "$VERSION"
+          # 单调递增：major*10000 + minor*100 + patch
+          echo "name=$VERSION" >> "$GITHUB_OUTPUT"
           echo "code=$(( major * 10000 + minor * 100 + patch ))" >> "$GITHUB_OUTPUT"
 
-      - name: Assemble release APK
+      - name: Assemble signed release APK
         env:
           NOVELSTACK_VERSION: ${{ steps.ver.outputs.name }}
           NOVELSTACK_VERSION_CODE: ${{ steps.ver.outputs.code }}
@@ -56,16 +103,30 @@ jobs:
           NOVELSTACK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           NOVELSTACK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           NOVELSTACK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: cd android && ./gradlew :androidApp:assembleRelease
+        run: |
+          set -euo pipefail
+          for pair in \
+            "KEYSTORE_B64:$NOVELSTACK_KEYSTORE_B64" \
+            "STORE_PASSWORD:$NOVELSTACK_STORE_PASSWORD" \
+            "KEY_ALIAS:$NOVELSTACK_KEY_ALIAS" \
+            "KEY_PASSWORD:$NOVELSTACK_KEY_PASSWORD"; do
+            key="${pair%%:*}"
+            val="${pair#*:}"
+            if [ -z "$val" ]; then
+              echo "::error::缺少签名 secret $key，拒绝构建（未签名包不能发布）"
+              exit 1
+            fi
+          done
+          cd android && ./gradlew :androidApp:assembleRelease
 
-      - name: Compute SHA-256
+      - name: Locate APK, verify signature, compute SHA-256
         id: hash
         run: |
           set -euo pipefail
           UNSIGNED=$(ls android/androidApp/build/outputs/apk/release/*-unsigned.apk 2>/dev/null || true)
-          APK=$(ls android/androidApp/build/outputs/apk/release/*.apk | grep -v -- '-unsigned' | head -n1 || true)
+          APK=$(ls android/androidApp/build/outputs/apk/release/*.apk 2>/dev/null | grep -v -- '-unsigned' | head -n1 || true)
           if [ -z "$APK" ]; then
-            echo "::error::未产出已签名 APK（缺签名 secrets）。未签名包不能安装，拒绝继续。"
+            echo "::error::未产出已签名 APK。目录内容："
             ls -l android/androidApp/build/outputs/apk/release/ || true
             exit 1
           fi
@@ -74,71 +135,60 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "APK: $APK"
           echo "SHA-256: $SHA"
-          # 回验签名，避免“打了签名但其实用了 debug key”这类静默错误
+
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1)
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "$APK" | head -n 5
+            echo "--- apksigner verify ---"
+            "$APKSIGNER" verify --verbose --print-certs "$APK"
           else
-            echo "::warning::未找到 apksigner，跳过签名回验"
+            echo "::error::未找到 apksigner，无法回验签名，拒绝发布"
+            exit 1
           fi
 
       - name: Write manifest for server config
         env:
           VERSION: ${{ steps.ver.outputs.name }}
           SHA: ${{ steps.hash.outputs.sha256 }}
-          MIRRORS: ${{ vars.APK_MIRRORS }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os
-          mirrors = [m.strip() for m in os.environ.get("MIRRORS", "").split(",") if m.strip()]
           doc = {
               "version": os.environ["VERSION"],
               "sha256": os.environ["SHA"],
-              "mirrors": mirrors,
+              "release_url": f"https://github.com/{os.environ['REPO']}/releases/tag/v{os.environ['VERSION']}",
           }
           with open("apk-manifest.json", "w", encoding="utf-8") as f:
               json.dump(doc, f, ensure_ascii=False, indent=2)
           print(json.dumps(doc, ensure_ascii=False, indent=2))
           PY
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: novelstack-apk
-          path: |
-            ${{ steps.hash.outputs.apk }}
-            apk-manifest.json
-
-      - name: Publish to mirrors
-        if: ${{ vars.APK_MIRRORS != '' }}
+      - name: Create GitHub Release and upload assets
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APK_PATH: ${{ steps.hash.outputs.apk }}
-          MIRRORS: ${{ vars.APK_MIRRORS }}
-          TOKEN: ${{ secrets.APK_UPLOAD_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.name }}
+          SHA: ${{ steps.hash.outputs.sha256 }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          IFS=',' read -ra URLS <<< "$MIRRORS"
-          ok=0
-          for u in "${URLS[@]}"; do
-            u_trimmed="$(echo "$u" | xargs)"
-            [ -z "$u_trimmed" ] && continue
-            if curl -fsS --max-time 120 -X PUT \
-                 -H "Authorization: Bearer ${TOKEN}" \
-                 -H "Content-Type: application/vnd.android.package-archive" \
-                 --data-binary @"$APK_PATH" "$u_trimmed"; then
-              echo "uploaded -> $u_trimmed"
-              ok=$((ok+1))
-            else
-              echo "::warning::upload failed -> $u_trimmed"
-            fi
-          done
-          echo "published to $ok mirror(s)"
-          if [ "$ok" -eq 0 ]; then
-            echo "::error::all mirrors failed"
-            exit 1
+          TAG="v$VERSION"
+          TITLE="NovelStack $VERSION"
+          NOTES=$(printf '带签名 release APK，已通过 apksigner 回验。\n\n- SHA-256: `%s`\n- 直接下载下方 `novelstack-release.apk` 安装即可。\n- 服务端更新配置请参考 `apk-manifest.json`。\n' "$SHA")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，上传资产"
+            gh release upload "$TAG" "$APK_PATH#novelstack-release.apk" apk-manifest.json --clobber
+          else
+            gh release create "$TAG" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              $([ "$PRERELEASE" = "true" ] && echo "--prerelease") \
+              "$APK_PATH#novelstack-release.apk" \
+              apk-manifest.json
           fi
+          echo "Release 已发布：$TAG"
 
       - name: Job summary
         if: always()
@@ -151,6 +201,7 @@ jobs:
             echo "| versionName | \`${{ steps.ver.outputs.name }}\` |"
             echo "| versionCode | \`${{ steps.ver.outputs.code }}\` |"
             echo "| SHA-256 | \`${{ steps.hash.outputs.sha256 }}\` |"
+            echo "| 下载 | [GitHub Release](https://github.com/${{ github.repository }}/releases/tag/v${{ steps.ver.outputs.name }}) |"
             echo ""
             echo "服务端需同步设置 \`APP_VERSION\` 与本 SHA-256（见 apk-manifest.json）。"
           } >> "$GITHUB_STEP_SUMMARY"
