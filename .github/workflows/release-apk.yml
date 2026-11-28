@@ -103,6 +103,9 @@ jobs:
           NOVELSTACK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           NOVELSTACK_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           NOVELSTACK_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          # tinypinyin(com.github.promeg) 只存在于 jcenter/阿里云 public 镜像，
+          # Google/MavenCentral 官方源解析不到；CI 必须走镜像，否则 release 构建必失败。
+          NOVELSTACK_MAVEN_MIRROR: ${{ vars.NOVELSTACK_MAVEN_MIRROR || 'https://maven.aliyun.com/repository/public/' }}
         run: |
           set -euo pipefail
           for pair in \
