@@ -204,6 +204,7 @@ func encodeStd(b []byte) string {
 			out.WriteByte('=')
 		}
 	}
+
 	return out.String()
 }
 
@@ -213,5 +214,78 @@ func TestEmptyInputRejected(t *testing.T) {
 	var ct bytes.Buffer
 	if _, err := EncryptStream(strings.NewReader(""), &ct, dek, "b", 1<<20); err != ErrBadFormat {
 		t.Fatalf("empty input accepted: %v", err)
+	}
+}
+
+// 按字节区间解密：覆盖单块内、跨块、首块、末块、空区间，
+// 结果与整本解密后切片完全一致。
+func TestDecryptRange(t *testing.T) {
+	dek := newDEKForTest(t)
+	const chunk = 64 << 10
+	// 构造 2.5 块的数据，确保能覆盖跨块与末块（不满）场景。
+	size := chunk*2 + 1234
+	plain := make([]byte, size)
+	for i := range plain {
+		plain[i] = byte(i * 31)
+	}
+	var ct bytes.Buffer
+	if _, err := EncryptStream(bytes.NewReader(plain), &ct, dek, "book-range", chunk); err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	cipher := ct.Bytes()
+
+	cases := []struct{ start, end int }{
+		{0, 100},                 // 首块内
+		{chunk - 10, chunk + 10}, // 跨块边界
+		{chunk + 7, chunk*2 - 3}, // 单块（第二块）
+		{chunk * 2, size},        // 末块（不满）
+		{0, size},                // 整本
+		{500, 500},               // 空区间
+	}
+	for _, c := range cases {
+		var out bytes.Buffer
+		n, err := DecryptRange(bytes.NewReader(cipher), &out, dek, "book-range", chunk,
+			int64(c.start), int64(c.end))
+		if err != nil {
+			t.Fatalf("range [%d,%d): %v", c.start, c.end, err)
+		}
+		if n != int64(c.end-c.start) {
+			t.Fatalf("range [%d,%d) size=%d", c.start, c.end, n)
+		}
+		want := plain[c.start:c.end]
+		if !bytes.Equal(out.Bytes(), want) {
+			t.Fatalf("range [%d,%d) content mismatch", c.start, c.end)
+		}
+	}
+}
+
+// 篡改目标块必须失败：按区间读取同样要做 GCM 认证。
+func TestDecryptRangeTamper(t *testing.T) {
+	dek := newDEKForTest(t)
+	const chunk = 64 << 10
+	plain := make([]byte, chunk*2)
+	for i := range plain {
+		plain[i] = byte(i)
+	}
+	var ct bytes.Buffer
+	if _, err := EncryptStream(bytes.NewReader(plain), &ct, dek, "book-tamper", chunk); err != nil {
+		t.Fatal(err)
+	}
+	cipher := append([]byte(nil), ct.Bytes()...)
+	// 翻转第二块密文中的一个字节（跳过头 + 第一块 12+chunk+16）。
+	target := HeaderSize + (NonceSize + chunk + 16) + NonceSize + 5
+	cipher[target] ^= 0xff
+
+	var out bytes.Buffer
+	_, err := DecryptRange(bytes.NewReader(cipher), &out, dek, "book-tamper", chunk,
+		int64(chunk), int64(chunk*2))
+	if err != ErrTampered {
+		t.Fatalf("tampered second chunk: got %v want ErrTampered", err)
+	}
+	// 只读第一块不应受第二块篡改影响。
+	out.Reset()
+	if _, err := DecryptRange(bytes.NewReader(cipher), &out, dek, "book-tamper", chunk,
+		0, int64(chunk)); err != nil {
+		t.Fatalf("clean first chunk affected by tamper: %v", err)
 	}
 }
