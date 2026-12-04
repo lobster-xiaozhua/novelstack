@@ -278,6 +278,102 @@ func DecryptStream(r io.Reader, w io.Writer, dek []byte, bookID string, expectCh
 	}
 }
 
+// DecryptRange 只解密覆盖明文字节区间 [startByte, endByte) 的 chunk，把该区间的
+// 明文按序写入 w，返回写入字节数。
+//
+// 它复用与 DecryptStream 完全相同的逐块布局与校验：每块独立校验 GCM tag 与
+// AAD（绑定 bookID + chunkIndex），因此任何被读取块的篡改都会返回 ErrTampered。
+// 由于只读取目标区间，无法计算整本 SHA-256；完整性由逐块 GCM tag 保证——
+// 这与整本读取的完整性根一致（GCM 是本格式的认证基础）。
+//
+// 前置条件：r 必须支持 Seek；chunkSize 与 expectChunkSize 必须一致；
+// [startByte,endByte) 必须落在 [0, 明文总长] 内（调用方用 book.SizeBytes 约束）。
+func DecryptRange(r io.ReadSeeker, w io.Writer, dek []byte, bookID string,
+	expectChunkSize int, startByte, endByte int64) (size int64, err error) {
+	if startByte < 0 || endByte < startByte {
+		return 0, fmt.Errorf("%w: 非法字节区间", ErrBadFormat)
+	}
+	if endByte == startByte {
+		return 0, nil
+	}
+	if expectChunkSize < 64<<10 || expectChunkSize > 16<<20 {
+		return 0, fmt.Errorf("%w: chunkSize 异常", ErrBadFormat)
+	}
+	aead, err := gcmOpen(dek)
+	if err != nil {
+		return 0, err
+	}
+	header := make([]byte, HeaderSize)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return 0, fmt.Errorf("%w: 头部不完整", ErrBadFormat)
+	}
+	if string(header[0:4]) != string(FormatMagic[:]) {
+		return 0, fmt.Errorf("%w: magic 不匹配", ErrBadFormat)
+	}
+	if header[4] != FormatVersion {
+		return 0, fmt.Errorf("%w: 不支持的格式版本 %d", ErrBadFormat, header[4])
+	}
+	chunkSize := int(binary.LittleEndian.Uint32(header[5:9]))
+	if chunkSize != expectChunkSize {
+		return 0, fmt.Errorf("%w: chunkSize 与记录不符", ErrBadFormat)
+	}
+
+	cs := int64(chunkSize)
+	first := startByte / cs
+	last := (endByte - 1) / cs
+	// first 之前的块均为满块，可直接按固定步长定位。
+	off := int64(HeaderSize) + first*(int64(NonceSize)+cs+16)
+	if _, err := r.Seek(off, io.SeekStart); err != nil {
+		return 0, fmt.Errorf("定位密文块失败: %w", err)
+	}
+
+	for idx := first; idx <= last; idx++ {
+		nonce := make([]byte, NonceSize)
+		if _, err := io.ReadFull(r, nonce); err != nil {
+			return 0, fmt.Errorf("%w: 读取 nonce 失败", ErrBadFormat)
+		}
+		ct, err := io.ReadAll(io.LimitReader(r, cs+16))
+		if err != nil {
+			return 0, fmt.Errorf("读取密文块失败: %w", err)
+		}
+		if len(ct) == 0 || int64(len(ct)) > cs+16 {
+			return 0, fmt.Errorf("%w: 密文块长度异常", ErrBadFormat)
+		}
+		plain, err := aead.Open(nil, nonce, ct, buildAAD(uint32(idx), bookID))
+		if err != nil {
+			return 0, ErrTampered
+		}
+		// 本块明文在整个明文流中的范围，与目标区间取交集。
+		blkStart := idx * cs
+		blkEnd := blkStart + int64(len(plain))
+		lo, hi := startByte, endByte
+		if blkStart > lo {
+			lo = blkStart
+		}
+		if blkEnd < hi {
+			hi = blkEnd
+		}
+		if lo < hi {
+			seg := plain[lo-blkStart : hi-blkStart]
+			for len(seg) > 0 {
+				n, werr := w.Write(seg)
+				if werr != nil {
+					return 0, werr
+				}
+				if n == 0 {
+					return 0, io.ErrShortWrite
+				}
+				seg = seg[n:]
+				size += int64(n)
+			}
+		}
+	}
+	if size != endByte-startByte {
+		return 0, fmt.Errorf("%w: 区间长度不符 got=%d want=%d", ErrBadFormat, size, endByte-startByte)
+	}
+	return size, nil
+}
+
 // countingWriter 计数写入字节总数。
 type countingWriter struct {
 	w io.Writer
