@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"novelstack/internal/chapterscan"
+	"novelstack/internal/cryptobox"
 )
 
 // ChapterRow 是章节目录的一行：只有标题与字数，不含正文。
@@ -40,13 +43,15 @@ func (s *Store) SaveChapters(ctx context.Context, bookID string, chapters []chap
 		return err
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO book_chapters
-		(book_id, chapter_index, title, chars, start_rune, end_rune) VALUES (?,?,?,?,?,?)`)
+		(book_id, chapter_index, title, chars, start_rune, end_rune, start_byte, end_byte)
+		VALUES (?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, c := range chapters {
-		if _, err := stmt.ExecContext(ctx, bookID, c.Index, c.Title, c.Chars, c.Start, c.End); err != nil {
+		if _, err := stmt.ExecContext(ctx, bookID, c.Index, c.Title, c.Chars, c.Start, c.End,
+			c.StartByte, c.EndByte); err != nil {
 			return err
 		}
 	}
@@ -58,8 +63,8 @@ func (s *Store) SaveChapters(ctx context.Context, bookID string, chapters []chap
 
 // ListChapters 读取章节目录（不含正文）。
 func (s *Store) ListChapters(ctx context.Context, bookID string) ([]chapterscan.Chapter, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT chapter_index, title, chars, start_rune, end_rune
-		FROM book_chapters WHERE book_id = ? ORDER BY chapter_index`, bookID)
+	rows, err := s.db.QueryContext(ctx, `SELECT chapter_index, title, chars, start_rune, end_rune,
+		start_byte, end_byte FROM book_chapters WHERE book_id = ? ORDER BY chapter_index`, bookID)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +72,8 @@ func (s *Store) ListChapters(ctx context.Context, bookID string) ([]chapterscan.
 	var out []chapterscan.Chapter
 	for rows.Next() {
 		var c chapterscan.Chapter
-		if err := rows.Scan(&c.Index, &c.Title, &c.Chars, &c.Start, &c.End); err != nil {
+		if err := rows.Scan(&c.Index, &c.Title, &c.Chars, &c.Start, &c.End,
+			&c.StartByte, &c.EndByte); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
@@ -294,14 +300,31 @@ func (svc *Service) Chapters(w http.ResponseWriter, r *http.Request, bookID, use
 // 解密并返回单章纯文本，支持 If-None-Match/ETag（客户端已缓存且未变更时 304）。
 func (svc *Service) ChapterPlain(w http.ResponseWriter, r *http.Request, bookID string, index int, username, ip string) {
 	ctx := r.Context()
-	meta, plain, err := svc.LoadPlaintextFor(ctx, bookID, username)
+	meta, err := svc.Store.GetOwned(ctx, bookID, username, false)
 	if err != nil {
 		svc.auditLoadError(ctx, bookID, username, ip, "chapter_plain", err)
 		st, msg := errStatus(err)
 		writeErr(w, st, msg)
 		return
 	}
-	chapters := chapterscan.Split(string(plain))
+	// 章节目录来自 DB（上传/reparse 时已扫描），不再解密+重切整本书只为定位。
+	chapters, err := svc.Store.ListChapters(ctx, bookID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	// 目录缺失（极旧数据）时解密一次补齐。
+	if len(chapters) == 0 {
+		_, plain, lerr := svc.LoadPlaintextFor(ctx, bookID, username)
+		if lerr != nil {
+			svc.auditLoadError(ctx, bookID, username, ip, "chapter_plain", lerr)
+			st, msg := errStatus(lerr)
+			writeErr(w, st, msg)
+			return
+		}
+		chapters = chapterscan.Split(string(plain))
+		_ = svc.Store.SaveChapters(ctx, bookID, chapters)
+	}
 	if index < 0 || index >= len(chapters) {
 		writeErr(w, http.StatusNotFound, "chapter not found")
 		return
@@ -315,9 +338,41 @@ func (svc *Service) ChapterPlain(w http.ResponseWriter, r *http.Request, bookID 
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	runes := []rune(string(plain))
-	// 净化只发生在输出前：密文、明文文件、检索索引都不受影响。
-	text := svc.PurgeText(string(runes[ch.Start:ch.End]))
+
+	var text string
+	if ch.EndByte > 0 && ch.EndByte >= ch.StartByte {
+		// 快速路径：只解密覆盖本章的 chunk（20MB → 通常几十 KB）。
+		raw, derr := svc.loadChapterBytes(ctx, meta, ch)
+		if derr != nil {
+			svc.auditLoadError(ctx, bookID, username, ip, "chapter_plain", derr)
+			st, msg := errStatus(derr)
+			writeErr(w, st, msg)
+			return
+		}
+		text = svc.PurgeText(string(raw))
+	} else {
+		// 兼容路径：旧数据无字节偏移，整本解密后用 rune 偏移切片。
+		_, plain, lerr := svc.LoadPlaintextFor(ctx, bookID, username)
+		if lerr != nil {
+			svc.auditLoadError(ctx, bookID, username, ip, "chapter_plain", lerr)
+			st, msg := errStatus(lerr)
+			writeErr(w, st, msg)
+			return
+		}
+		runes := []rune(string(plain))
+		if ch.Start < 0 || ch.End > len(runes) || ch.Start > ch.End {
+			writeErr(w, http.StatusNotFound, "chapter not found")
+			return
+		}
+		// 以新目录为准重切，避免旧偏移与文本错位。
+		fresh := chapterscan.Split(string(plain))
+		if index >= 0 && index < len(fresh) {
+			fc := fresh[index]
+			text = svc.PurgeText(string(runes[fc.Start:fc.End]))
+		} else {
+			text = svc.PurgeText(string(runes[ch.Start:ch.End]))
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -328,6 +383,33 @@ func (svc *Service) ChapterPlain(w http.ResponseWriter, r *http.Request, bookID 
 	_, _ = w.Write([]byte(text))
 	svc.Audit.Record(ctx, username, ip, "chapter_plain", bookID, "ok",
 		fmt.Sprintf("chapter=%d bytes=%d", index, len(text)))
+}
+
+// loadChapterBytes 只解密单章覆盖的 chunk，返回该章明文字节。
+// 完整性由逐块 GCM tag 校验保证（见 cryptobox.DecryptRange）。
+func (svc *Service) loadChapterBytes(ctx context.Context, meta *Book, ch chapterscan.Chapter) ([]byte, error) {
+	dek, err := svc.unwrapDEK(ctx, meta.ID)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filepath.Join(svc.CiphertextDir, meta.ID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var buf strings.Builder
+	end := int64(ch.EndByte)
+	if end > meta.SizeBytes {
+		end = meta.SizeBytes // 防御越界：以 DB 记录的明文大小为上限
+	}
+	if _, err := cryptobox.DecryptRange(f, &buf, dek, meta.ID, meta.ChunkSize,
+		int64(ch.StartByte), end); err != nil {
+		return nil, err
+	}
+	return []byte(buf.String()), nil
 }
 
 // Ack 处理 POST /api/books/{id}/chapters/{index}/ack：客户端本地索引回执。
@@ -370,7 +452,7 @@ func (svc *Service) Ack(w http.ResponseWriter, r *http.Request, bookID string, i
 		return
 	}
 	svc.Audit.Record(ctx, username, ip, "chapter_ack", bookID, "ok",
-		fmt.Sprintf("chapter=%d client=%s prev=%d/%d", index, req.ClientID, acked, total))
+		fmt.Sprintf("chapter=%d client=%s prev=%d/%d", index, acked, total))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"book_id":       bookID,
@@ -380,7 +462,7 @@ func (svc *Service) Ack(w http.ResponseWriter, r *http.Request, bookID string, i
 }
 
 // PatchMeta 处理 PATCH /api/books/{id}：只允许更新可索引元数据。
-func (svc *Service) PatchMeta(w http.ResponseWriter, r *http.Request, bookID, username, ip string) {
+func (svc *Service) PatchMeta(w http.ResponseWriter, r *http.Request, bookID string) {
 	ctx := r.Context()
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
 		writeErr(w, http.StatusUnsupportedMediaType, "application/json required")
