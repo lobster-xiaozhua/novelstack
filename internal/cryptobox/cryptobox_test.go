@@ -204,7 +204,6 @@ func encodeStd(b []byte) string {
 			out.WriteByte('=')
 		}
 	}
-
 	return out.String()
 }
 
