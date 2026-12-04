@@ -409,6 +409,18 @@ CREATE TABLE IF NOT EXISTS ip_blocklist (
 CREATE INDEX IF NOT EXISTS idx_ip_blocklist_expires ON ip_blocklist(expires_at);
 `,
 	},
+	{
+		Version: 12,
+		SQL: `
+-- 按需解密：章节的 UTF-8 字节偏移，供 /plain 只解密目标 chunk，
+-- 不再为取一章而解密整本书。rune 偏移（start_rune/end_rune）仍保留，
+-- ETag 继续基于 rune 偏移，语义不变。
+-- 旧数据默认 0：读取层检测到 end_byte=0 时回退到整本解密 + rune 切片，
+-- 保证升级前的书籍仍可读（下次 reparse/重传会自动补齐字节偏移）。
+ALTER TABLE book_chapters ADD COLUMN start_byte INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE book_chapters ADD COLUMN end_byte   INTEGER NOT NULL DEFAULT 0;
+`,
+	},
 }
 
 // Open 打开（必要时创建）SQLite 数据库，启用 WAL 与 busy_timeout，并执行迁移。
