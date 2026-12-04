@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 // 第九阶段验收：
@@ -48,6 +49,11 @@ func TestTelemetryBatchAcceptsGzipAndSanitizes(t *testing.T) {
 	dev, _ := registerDevice(t, s, "遥测测试机")
 
 	stack := strings.Repeat("  at com.example.Foo.run(Foo.kt:42)\n", 3)
+	// 事件时间相对"现在"生成：控制台查询按 days=7 过滤，写死日期会随时间推移
+	// 滑出窗口导致测试假失败（曾经踩过 2026-11-27 的坑）。
+	now := time.Now().UTC()
+	tsCrash := now.Add(-time.Hour).Format(time.RFC3339)
+	tsAPI := now.Add(-30 * time.Minute).Format(time.RFC3339)
 	payload, _ := json.Marshal(map[string]any{
 		"device_id":   "dev-telemetry-1",
 		"app_version": "0.2.1",
@@ -56,7 +62,7 @@ func TestTelemetryBatchAcceptsGzipAndSanitizes(t *testing.T) {
 		"events": []map[string]any{
 			{
 				"id": "e1", "kind": "CRASH", "name": "java.lang.IllegalStateException",
-				"ts": "2026-11-27T10:00:00Z", "stack": stack, "count": 3,
+				"ts": tsCrash, "stack": stack, "count": 3,
 				"context": map[string]any{
 					"screen": "Reader",
 					"text":   "这是正文，服务端必须丢弃",
@@ -65,7 +71,7 @@ func TestTelemetryBatchAcceptsGzipAndSanitizes(t *testing.T) {
 			},
 			{
 				"id": "e2", "kind": "API", "name": "/api/discover",
-				"ts": "2026-11-27T10:01:00Z", "duration_ms": 240,
+				"ts": tsAPI, "duration_ms": 240,
 			},
 		},
 	})
