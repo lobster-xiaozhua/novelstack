@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"novelstack/clientcore"
+	"novelstack/internal/chapterscan"
 	"novelstack/internal/search"
 )
 
@@ -610,5 +611,47 @@ func TestClientSnapshotTamper(t *testing.T) {
 	kp2 := &clientcore.FileKeyProvider{SaltPath: filepath.Join(dir, "s"), Passphrase: []byte("other-passphrase")}
 	if _, err := clientcore.Open(filepath.Join(dir, "i.enc"), kp2, "c"); err == nil {
 		t.Fatal("错误密钥必须解密失败")
+	}
+}
+
+// 按块解密正确性：上传一本跨多个 1MiB 块的小说，逐章 GET /plain，
+// 每章内容必须与原文按 chapterscan.Split 切出的结果字节级一致。
+// 这验证 DecryptRange 的块定位、跨块拼接与边界切片。
+func TestChapterPlainRangeMatchesFullText(t *testing.T) {
+	requireFullStack(t)
+	s := newStack(t)
+	client := loginOK(t, s)
+
+	// 构造 ~2.5MiB、每章正文各约 600KB 的 5 章文本，确保跨块且末块不满。
+	var body strings.Builder
+	para := strings.Repeat("这是一段用于验证按块解密正确性的正文，字字句句都要精确还原。", 20000) + "\n"
+	for i := 1; i <= 5; i++ {
+		fmt.Fprintf(&body, "第%d章 跨块测试\n", i)
+		body.WriteString(para)
+	}
+	full := body.String()
+	if len(full) < 2<<20 {
+		t.Fatalf("测试文本太小: %d", len(full))
+	}
+	want := chapterscan.Split(full)
+	if len(want) != 5 {
+		t.Fatalf("章节切分异常: %d", len(want))
+	}
+
+	bookID, _ := uploadBookMeta(t, client, s.ts.URL, "跨块书", "测试", "", "", full)
+	for i, ch := range want {
+		resp, err := client.Get(fmt.Sprintf("%s/api/books/%s/chapters/%d/plain", s.ts.URL, bookID, i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := bodyString(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("第%d章 status=%d", i, resp.StatusCode)
+		}
+		runes := []rune(full)
+		expect := string(runes[ch.Start:ch.End])
+		if got != expect {
+			t.Fatalf("第%d章内容不一致: got %d 字节 want %d 字节", i, len(got), len(expect))
+		}
 	}
 }
