@@ -452,7 +452,7 @@ func (svc *Service) Ack(w http.ResponseWriter, r *http.Request, bookID string, i
 		return
 	}
 	svc.Audit.Record(ctx, username, ip, "chapter_ack", bookID, "ok",
-		fmt.Sprintf("chapter=%d client=%s prev=%d/%d", index, acked, total))
+		fmt.Sprintf("chapter=%d client=%s prev=%d/%d", index, req.ClientID, acked, total))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
 		"book_id":       bookID,
@@ -462,7 +462,7 @@ func (svc *Service) Ack(w http.ResponseWriter, r *http.Request, bookID string, i
 }
 
 // PatchMeta 处理 PATCH /api/books/{id}：只允许更新可索引元数据。
-func (svc *Service) PatchMeta(w http.ResponseWriter, r *http.Request, bookID string) {
+func (svc *Service) PatchMeta(w http.ResponseWriter, r *http.Request, bookID, username, ip string) {
 	ctx := r.Context()
 	if !isJSONContentType(r.Header.Get("Content-Type")) {
 		writeErr(w, http.StatusUnsupportedMediaType, "application/json required")
