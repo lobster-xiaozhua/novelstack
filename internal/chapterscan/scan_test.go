@@ -152,7 +152,11 @@ func TestRealWorldStuckHeading(t *testing.T) {
 	}
 	// 最大章不应吞掉几乎全书。
 	max := 0
-	for _, c := range got { if c.Chars > max { max = c.Chars } }
+	for _, c := range got {
+		if c.Chars > max {
+			max = c.Chars
+		}
+	}
 	if max > 2500 {
 		t.Errorf("某章吞掉过多正文: max=%d total=%d", max, len([]rune(text)))
 	}
@@ -161,5 +165,9 @@ func TestRealWorldStuckHeading(t *testing.T) {
 	if len(scan) != len(got) {
 		t.Fatalf("scanner/split 不一致: %d vs %d", len(scan), len(got))
 	}
-	for i := range got { if scan[i] != got[i] { t.Fatalf("第%d章不一致 want=%+v got=%+v", i, got[i], scan[i]) } }
+	for i := range got {
+		if scan[i] != got[i] {
+			t.Fatalf("第%d章不一致 want=%+v got=%+v", i, got[i], scan[i])
+		}
+	}
 }
