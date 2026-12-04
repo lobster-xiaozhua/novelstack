@@ -57,12 +57,17 @@ const minChapterRunes = 100
 const maxTitleRunes = 60
 
 // Chapter 是一章的定位信息（Start/End 为 rune 偏移，左闭右开）。
+// StartByte/EndByte 是对应的 UTF-8 字节偏移（左闭右开），供按块解密时
+// 直接定位目标 chunk，避免为取一章而解密整本书。rune 与字节偏移语义等价，
+// 由 Split 与 Scanner 各自独立计算，一致性测试会校验两者完全相等。
 type Chapter struct {
-	Index int
-	Title string
-	Chars int
-	Start int
-	End   int
+	Index     int
+	Title     string
+	Chars     int
+	Start     int
+	End       int
+	StartByte int
+	EndByte   int
 }
 
 // IsHeading 判断一行（已去掉行尾换行）的行首是否为章节标题标记。
@@ -191,22 +196,27 @@ func finalizeChapters(chapters []Chapter) []Chapter {
 
 	// 4. 合并目录章到相邻正文章 + 回填标题。
 	out := make([]Chapter, 0, n)
-	pendingStart := -1 // 段首目录章无法并入上一章时，暂存起点给下一章
+	pendingStart := -1    // 段首目录章无法并入上一章时，暂存起点给下一章
+	pendingStartByte := 0 // 与 pendingStart 对应的字节偏移
 	for i, c := range chapters {
 		if toc[i] {
 			if len(out) > 0 {
 				prev := &out[len(out)-1]
 				prev.End = c.End
+				prev.EndByte = c.EndByte
 				prev.Chars = prev.End - prev.Start
 			} else if pendingStart < 0 {
 				pendingStart = c.Start
+				pendingStartByte = c.StartByte
 			}
 			continue
 		}
 		if pendingStart >= 0 {
 			c.Start = pendingStart
+			c.StartByte = pendingStartByte
 			c.Chars = c.End - c.Start
 			pendingStart = -1
+			pendingStartByte = 0
 		}
 		if k := headingKey(c.Title); k != "" {
 			if t, ok := dir[k]; ok {
@@ -220,7 +230,8 @@ func finalizeChapters(chapters []Chapter) []Chapter {
 	if len(out) == 0 && len(chapters) > 0 {
 		last := chapters[len(chapters)-1]
 		out = append(out, Chapter{Title: "全文", Chars: last.End - chapters[0].Start,
-			Start: chapters[0].Start, End: last.End})
+			Start: chapters[0].Start, End: last.End,
+			StartByte: chapters[0].StartByte, EndByte: last.EndByte})
 	}
 	for i := range out {
 		out[i].Index = i
@@ -237,27 +248,33 @@ func Split(text string) []Chapter {
 	}
 	matches := HeadingPattern.FindAllStringIndex(text, -1)
 	if len(matches) == 0 {
-		return []Chapter{{Index: 0, Title: "全文", Chars: len(runes), Start: 0, End: len(runes)}}
+		return []Chapter{{Index: 0, Title: "全文", Chars: len(runes), Start: 0, End: len(runes),
+			StartByte: 0, EndByte: len(text)}}
 	}
 	runeAt := func(byteIdx int) int { return utf8.RuneCountInString(text[:byteIdx]) }
 
 	var out []Chapter
 	firstStart := runeAt(matches[0][0])
 	if strings.TrimSpace(string(runes[:firstStart])) != "" {
-		out = append(out, Chapter{Index: 0, Title: "前言", Chars: firstStart, Start: 0, End: firstStart})
+		out = append(out, Chapter{Index: 0, Title: "前言", Chars: firstStart, Start: 0, End: firstStart,
+			StartByte: 0, EndByte: matches[0][0]})
 	}
 	for i, m := range matches {
 		start := runeAt(m[0])
 		end := len(runes)
+		endByte := len(text)
 		if i+1 < len(matches) {
 			end = runeAt(matches[i+1][0])
+			endByte = matches[i+1][0]
 		}
 		out = append(out, Chapter{
-			Index: len(out),
-			Title: clipTitle(string(runes[start:end])),
-			Chars: end - start,
-			Start: start,
-			End:   end,
+			Index:     len(out),
+			Title:     clipTitle(string(runes[start:end])),
+			Chars:     end - start,
+			Start:     start,
+			End:       end,
+			StartByte: m[0],
+			EndByte:   endByte,
 		})
 	}
 	return finalizeChapters(out)
@@ -273,9 +290,11 @@ type Scanner struct {
 	maxTitles int
 	line      []byte
 
-	runes     int  // 已消费的 rune 数（含换行）
-	lineStart int  // 当前行首的 rune 偏移
-	nonBlank  bool // 是否出现过非空、非标题行（用于判断"前言"）
+	runes         int  // 已消费的 rune 数（含换行）
+	bytes         int  // 已消费的字节数（含换行）
+	lineStart     int  // 当前行首的 rune 偏移
+	lineStartByte int  // 当前行首的字节偏移
+	nonBlank      bool // 是否出现过非空、非标题行（用于判断"前言"）
 
 	pending *Chapter // 尚未确定结束位置的当前章
 	out     []Chapter
@@ -294,10 +313,12 @@ func New(maxTitles int) *Scanner {
 // rune 计数按 UTF-8 起始字节递增；超长行仍保留前 512 字节用于行首标题识别。
 func (s *Scanner) Write(p []byte) (int, error) {
 	for _, b := range p {
+		s.bytes++ // 每个字节都计入（含换行与 UTF-8 续字节）
 		if b == '\n' {
 			s.flushLine()
 			s.runes++ // 换行本身占一个字符，归属上一章
 			s.lineStart = s.runes
+			s.lineStartByte = s.bytes
 			continue
 		}
 		if len(s.line) < maxLineBytes {
@@ -326,19 +347,20 @@ func (s *Scanner) flushLine() {
 	}
 	// 命中标题行：结束上一章（或补一个"前言"）
 	if s.pending != nil {
-		s.emit(s.pending.Start, s.lineStart, s.pending.Title)
+		s.emit(s.pending.Start, s.lineStart, s.pending.StartByte, s.lineStartByte, s.pending.Title)
 	} else if s.nonBlank && s.lineStart > 0 {
-		s.emit(0, s.lineStart, "前言")
+		s.emit(0, s.lineStart, 0, s.lineStartByte, "前言")
 	}
-	s.pending = &Chapter{Title: clipTitle(text), Start: s.lineStart}
+	s.pending = &Chapter{Title: clipTitle(text), Start: s.lineStart, StartByte: s.lineStartByte}
 }
 
-func (s *Scanner) emit(start, end int, title string) {
+func (s *Scanner) emit(start, end, startByte, endByte int, title string) {
 	if len(s.out) >= s.maxTitles {
 		s.dropped++
 		return
 	}
-	s.out = append(s.out, Chapter{Index: len(s.out), Title: title, Chars: end - start, Start: start, End: end})
+	s.out = append(s.out, Chapter{Index: len(s.out), Title: title, Chars: end - start,
+		Start: start, End: end, StartByte: startByte, EndByte: endByte})
 }
 
 // Close 结束扫描并返回章节列表。
@@ -348,14 +370,15 @@ func (s *Scanner) Close() []Chapter {
 		s.flushLine()
 	}
 	if s.pending != nil {
-		s.emit(s.pending.Start, s.runes, s.pending.Title)
+		s.emit(s.pending.Start, s.runes, s.pending.StartByte, s.bytes, s.pending.Title)
 		s.pending = nil
 	}
 	if len(s.out) == 0 {
 		if s.runes == 0 {
 			return nil
 		}
-		return []Chapter{{Index: 0, Title: "全文", Chars: s.runes, Start: 0, End: s.runes}}
+		return []Chapter{{Index: 0, Title: "全文", Chars: s.runes, Start: 0, End: s.runes,
+			StartByte: 0, EndByte: s.bytes}}
 	}
 	return finalizeChapters(s.out)
 }
